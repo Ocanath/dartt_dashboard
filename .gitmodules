@@ -1,6 +1,3 @@
-[submodule "external/dartt-protocol"]
-	path = external/dartt-protocol
-	url = https://github.com/ocanath/dartt-protocol
 [submodule "external/byte-stuffing"]
 	path = external/byte-stuffing
 	url = https://github.com/ocanath/byte-stuffing
@@ -13,12 +10,6 @@
 [submodule "external/json"]
 	path = external/json
 	url = https://github.com/nlohmann/json.git
-[submodule "external/libdwarf"]
-	path = external/libdwarf
-	url = https://github.com/davea42/libdwarf-code.git
-[submodule "external/ELFIO"]
-	path = external/ELFIO
-	url = https://github.com/serge1/ELFIO.git
 [submodule "tinycsocket"]
 	path = external/tinycsocket
 	url = https://github.com/dosshell/tinycsocket
