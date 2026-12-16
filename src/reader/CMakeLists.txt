@@ -15,4 +15,5 @@ target_link_libraries(dartt_link PUBLIC
     cobs
     PPP
     serial
+    tinycsocket
 )

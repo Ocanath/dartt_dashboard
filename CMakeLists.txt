@@ -4,6 +4,13 @@ project(dartt_dashboard C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+# tinycsocket must be seen before <winsock.h>. Keep windows.h from dragging in
+# winsock.h (which defines _WINSOCKAPI_ and trips tinycsocket.h's ordering guard)
+# so winsock2.h can be used cleanly for the socket transports.
+if(WIN32)
+    add_compile_definitions(WIN32_LEAN_AND_MEAN)
+endif()
+
 # ============================================================================
 # External Dependencies
 # ============================================================================
@@ -41,6 +48,9 @@ add_subdirectory(external/dartt-protocol)
 
 # nlohmann/json (provides: nlohmann_json::nlohmann_json)
 add_subdirectory(external/json)
+
+# tinycsocket (provides: tinycsocket) - TCP/UDP transports for dartt_link
+add_subdirectory(external/tinycsocket)
 
 # libdwarf (provides: dwarf)
 # Disable components we don't need

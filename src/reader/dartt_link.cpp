@@ -2,6 +2,29 @@
 
 #include <cstring>
 
+// Platform socket headers for the one thing tinycsocket v0.3 does not expose:
+// flipping a socket into non-blocking mode so read_bytes drains without ever
+// stalling the read thread (mirrors the serial port's zero-timeout reads).
+#ifdef _WIN32
+#include <winsock2.h>
+#else
+#include <fcntl.h>
+#endif
+
+static void set_socket_nonblocking(TcsSocket sock)
+{
+#ifdef _WIN32
+	u_long mode = 1;
+	ioctlsocket(sock, FIONBIO, &mode);
+#else
+	int flags = fcntl(sock, F_GETFL, 0);
+	if (flags >= 0)
+	{
+		fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+	}
+#endif
+}
+
 
 DarttLink::DarttLink(dartt_mem_t & ctl, dartt_mem_t & periph, serial_message_type_t msgtype)
 {
@@ -16,16 +39,138 @@ DarttLink::DarttLink(dartt_mem_t & ctl, dartt_mem_t & periph, serial_message_typ
 	base_offset = 0;
 	pld = {};
 	transport_iface = transport_iface_t::SERIAL;
+	tcs_lib_init();	// ref-counted WSAStartup on Windows, no-op elsewhere
 }
 
 DarttLink::~DarttLink()
 {
-
+	disconnect_tcp();
+	disconnect_udp();
+	tcs_lib_free();
 }
 
 void DarttLink::init_serial(int baudrate)
 {
 	serial.autoconnect(baudrate);
+}
+
+// ---------------------------------------------------------------------------
+// Network transports
+// One interface is active at a time (selected via transport_iface). The sockets
+// are made non-blocking so read_bytes behaves exactly like the serial port:
+// drain whatever has arrived, return 0 immediately when the kernel buffer is dry.
+// ---------------------------------------------------------------------------
+
+bool DarttLink::init_tcp(const std::string & target_ip, uint16_t port)
+{
+	disconnect_tcp();
+
+	if (tcs_create(&tcp_sock_, TCS_TYPE_TCP_IP4) != TCS_SUCCESS)
+	{
+		tcp_sock_ = TCS_NULLSOCKET;
+		return false;
+	}
+
+	if (tcs_connect(tcp_sock_, target_ip.c_str(), port) != TCS_SUCCESS)
+	{
+		printf("TCP connect to %s:%u failed\n", target_ip.c_str(), port);
+		tcs_destroy(&tcp_sock_);
+		tcp_sock_ = TCS_NULLSOCKET;
+		return false;
+	}
+
+	// Disable Nagle. In tinycsocket v0.3 TCP_NODELAY is only exposed as the IP-level
+	// option TCS_SO_IP_NODELAY; to actually reach the TCP level we pass the protocol
+	// constant TCS_IPPROTO_TCP (== IPPROTO_TCP == SOL_TCP) as the option *level*.
+	int one = 1;
+	TcsReturnCode nd = tcs_set_option(tcp_sock_, TCS_IPPROTO_TCP, TCS_SO_IP_NODELAY, &one, sizeof(one));
+	if (nd != TCS_SUCCESS)
+	{
+		printf("Warning: failed to set TCP_NODELAY (rc=%d), Nagle may be active\n", (int)nd);
+	}
+
+	set_socket_nonblocking(tcp_sock_);
+	tcp_connected_ = true;
+	printf("TCP connected to %s:%u\n", target_ip.c_str(), port);
+	return true;
+}
+
+bool DarttLink::init_udp(const std::string & target_ip, uint16_t port)
+{
+	disconnect_udp();
+
+	if (tcs_create(&udp_sock_, TCS_TYPE_UDP_IP4) != TCS_SUCCESS)
+	{
+		udp_sock_ = TCS_NULLSOCKET;
+		return false;
+	}
+
+	// Bind 0.0.0.0:port so replies from the target land here.
+	if (tcs_bind(udp_sock_, port) != TCS_SUCCESS)
+	{
+		printf("UDP bind to port %u failed\n", port);
+		tcs_destroy(&udp_sock_);
+		udp_sock_ = TCS_NULLSOCKET;
+		return false;
+	}
+
+	// Resolve the send-to destination: target_ip:port.
+	std::string ipport = target_ip + ":" + std::to_string(port);
+	if (tcs_util_string_to_address(ipport.c_str(), &udp_target_) != TCS_SUCCESS)
+	{
+		printf("UDP target parse failed for %s\n", ipport.c_str());
+		tcs_destroy(&udp_sock_);
+		udp_sock_ = TCS_NULLSOCKET;
+		return false;
+	}
+
+	set_socket_nonblocking(udp_sock_);
+	udp_connected_ = true;
+	printf("UDP bound to 0.0.0.0:%u, target %s:%u\n", port, target_ip.c_str(), port);
+	return true;
+}
+
+void DarttLink::disconnect_tcp()
+{
+	tcp_connected_ = false;
+	if (tcp_sock_ != TCS_NULLSOCKET)
+	{
+		tcs_destroy(&tcp_sock_);
+		tcp_sock_ = TCS_NULLSOCKET;
+	}
+}
+
+void DarttLink::disconnect_udp()
+{
+	udp_connected_ = false;
+	if (udp_sock_ != TCS_NULLSOCKET)
+	{
+		tcs_destroy(&udp_sock_);
+		udp_sock_ = TCS_NULLSOCKET;
+	}
+}
+
+bool DarttLink::connected()
+{
+	switch (transport_iface)
+	{
+		case transport_iface_t::SERIAL:
+		{
+			return serial.connected();
+		}
+		case transport_iface_t::TCP:
+		{
+			return tcp_connected_.load();
+		}
+		case transport_iface_t::UDP:
+		{
+			return udp_connected_.load();
+		}
+		default:
+		{
+			return false;
+		}
+	}
 }
 
 void DarttLink::set_framing_mode(FramingMode mode)
@@ -171,7 +316,9 @@ void DarttLink::close_bin_log()
 void DarttLink::read_loop()
 {
     std::unique_lock<std::mutex> bus_lock(bus_mutex_, std::defer_lock);
-    uint8_t chunk[64];
+    // Sized to hold a full datagram — UDP/TCP deliver complete frames, unlike the
+    // byte-trickle of serial where 64 bytes sufficed.
+    uint8_t chunk[DARTT_LINK_BUF_SIZE];
     FramingMode active_mode = framing_mode_.load();
 
     while (running_)
@@ -190,10 +337,14 @@ void DarttLink::read_loop()
         {
 
 			std::chrono::steady_clock::time_point cur_time = std::chrono::steady_clock::now();
+			// Serial keeps the aggressive 10ms timeout; network transports relax it.
+			int reply_timeout_ms = (transport_iface == transport_iface_t::SERIAL)
+			                       ? read_request_timeout_ms
+			                       : net_read_reply_timeout_ms_;
             bool timed_out = awaiting_reply_ &&
                 (cur_time - last_request_time_) >
-                std::chrono::milliseconds(read_request_timeout_ms);
-			if(timed_out && serial.connected())
+                std::chrono::milliseconds(reply_timeout_ms);
+			if(timed_out && connected())
 			{
 				std::chrono::milliseconds ms = std::chrono::duration_cast<std::chrono::milliseconds>(cur_time.time_since_epoch());
 				printf("Timeout %lld\n", (long long)ms.count() );
@@ -619,10 +770,83 @@ void DarttLink::dispatch_read_requests(std::unique_lock<std::mutex>& bus_lock)
 
 void DarttLink::send_raw(const uint8_t* data, size_t len)
 {
-    serial.write(const_cast<uint8_t*>(data), (int)len);
+    switch (transport_iface)
+    {
+        case transport_iface_t::SERIAL:
+        {
+            serial.write(const_cast<uint8_t*>(data), (int)len);
+            break;
+        }
+        case transport_iface_t::TCP:
+        {
+            if (tcp_connected_.load())
+            {
+                size_t sent = 0;
+                tcs_send(tcp_sock_, data, len, TCS_NO_FLAGS, &sent);
+            }
+            break;
+        }
+        case transport_iface_t::UDP:
+        {
+            if (udp_connected_.load())
+            {
+                size_t sent = 0;
+                tcs_send_to(udp_sock_, data, len, TCS_NO_FLAGS, &udp_target_, &sent);
+            }
+            break;
+        }
+        default:
+        {
+            break;
+        }
+    }
 }
 
 int DarttLink::read_bytes(uint8_t* buf, int max)
 {
-    return serial.read(buf, max);
+    switch (transport_iface)
+    {
+        case transport_iface_t::SERIAL:
+        {
+            return serial.read(buf, max);
+        }
+        case transport_iface_t::TCP:
+        {
+            if (!tcp_connected_.load())
+            {
+                return 0;
+            }
+            size_t received = 0;
+            TcsReturnCode rc = tcs_receive(tcp_sock_, buf, (size_t)max, TCS_NO_FLAGS, &received);
+            if (rc == TCS_SUCCESS)
+            {
+                return (int)received;
+            }
+            if (rc == TCS_ERROR_SOCKET_CLOSED || rc == TCS_ERROR_NOT_CONNECTED)
+            {
+                disconnect_tcp();
+            }
+            return 0;	// WOULD_BLOCK / TIMED_OUT: kernel buffer drained
+        }
+        case transport_iface_t::UDP:
+        {
+            if (!udp_connected_.load())
+            {
+                return 0;
+            }
+            size_t received = 0;
+            struct TcsAddress src{};
+            // Datagrams arrive whole, so one recv yields a full frame.
+            TcsReturnCode rc = tcs_receive_from(udp_sock_, buf, (size_t)max, TCS_NO_FLAGS, &src, &received);
+            if (rc == TCS_SUCCESS)
+            {
+                return (int)received;
+            }
+            return 0;	// WOULD_BLOCK / TIMED_OUT: no datagram waiting
+        }
+        default:
+        {
+            return 0;
+        }
+    }
 }

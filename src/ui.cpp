@@ -874,6 +874,7 @@ bool render_live_expressions(DarttConfig& config, Plotter& plot, const std::stri
 			config.subscribed_dirty = true;
 	}
 
+	if (dl.transport_iface == DarttLink::transport_iface_t::SERIAL)
 	{
 		ImGui::SameLine();
 		ImGui::Text("Baudrate: ");
@@ -893,6 +894,49 @@ bool render_live_expressions(DarttConfig& config, Plotter& plot, const std::stri
 		{
 			if (ImGui::Button("Connect"))
 				dl.serial.autoconnect(baudrate);
+		}
+	}
+	else	// UDP or TCP
+	{
+		// Mirror dl.net_target_ip into an editable buffer; push edits back to the
+		// model while typing, otherwise refresh from the model (so config loads show).
+		static char ip_buf[64] = "";
+		ImGui::SameLine();
+		ImGui::Text("Target IP: ");
+		ImGui::SameLine();
+		ImGui::SetNextItemWidth(120);
+		ImGui::InputText("##net_ip", ip_buf, sizeof(ip_buf));
+		if (ImGui::IsItemActive())
+			dl.net_target_ip = ip_buf;
+		else
+			std::snprintf(ip_buf, sizeof(ip_buf), "%s", dl.net_target_ip.c_str());
+
+		ImGui::SameLine();
+		ImGui::Text("Port: ");
+		ImGui::SameLine();
+		ImGui::SetNextItemWidth(60);
+		ImGui::InputScalar("##net_port", ImGuiDataType_U16, &dl.net_port);
+
+		ImGui::SameLine();
+		if (dl.connected())
+		{
+			if (ImGui::Button("Disconnect"))
+			{
+				if (dl.transport_iface == DarttLink::transport_iface_t::TCP)
+					dl.disconnect_tcp();
+				else
+					dl.disconnect_udp();
+			}
+		}
+		else
+		{
+			if (ImGui::Button("Connect"))
+			{
+				if (dl.transport_iface == DarttLink::transport_iface_t::TCP)
+					dl.init_tcp(dl.net_target_ip, dl.net_port);
+				else
+					dl.init_udp(dl.net_target_ip, dl.net_port);
+			}
 		}
 	}
 

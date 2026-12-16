@@ -15,6 +15,7 @@
 #include "dartt.h"
 #include "dartt_sync.h"
 #include "serial.h"
+#include "tinycsocket.h"
 
 #define DARTT_LINK_BUF_SIZE 512
 
@@ -38,6 +39,20 @@ public:
 	~DarttLink();
 
 	void init_serial(int baudrate);
+
+	// Bring up/tear down the network transports. Each parses the UI-supplied
+	// target address and port and (re)builds the underlying socket. Safe to call
+	// while the read/write threads are running — send_raw/read_bytes gate on the
+	// per-transport connected flag.
+	bool init_tcp(const std::string & target_ip, uint16_t port);
+	bool init_udp(const std::string & target_ip, uint16_t port);
+	void disconnect_tcp();
+	void disconnect_udp();
+
+	// Publishes the connected() status of the currently selected transport.
+	// Replaces the read loop's direct serial.connected() probe so the bus-idle
+	// logic is transport agnostic.
+	bool connected();
 
 	// Select the byte-stuffing layer. Safe to call while running; rebuilds the cached
 	// read requests so they are re-encoded in the new mode.
@@ -97,7 +112,12 @@ public:
 		TCP = 3
 	};	
 	transport_iface_t transport_iface;
-	
+
+	// Network target, edited in the UI and persisted in the config JSON.
+	// Shared by both TCP and UDP (one interface is active at a time).
+	std::string net_target_ip = "127.0.0.1";
+	uint16_t    net_port       = 5000;
+
 	//hardware interfaces
     Serial       serial;
 
@@ -112,6 +132,13 @@ private:
     void dispatch_read_requests(std::unique_lock<std::mutex>& bus_lock);
     void send_raw(const uint8_t* data, size_t len);
     int  read_bytes(uint8_t* buf, int max);
+
+	// Network transport state. Sockets are TCS_NULLSOCKET when torn down.
+	TcsSocket          tcp_sock_ = TCS_NULLSOCKET;
+	TcsSocket          udp_sock_ = TCS_NULLSOCKET;
+	struct TcsAddress  udp_target_{};	// resolved destination for tcs_send_to
+	std::atomic<bool>  tcp_connected_{false};
+	std::atomic<bool>  udp_connected_{false};
 
 	// Byte-stuff the first `len` bytes of `frame` (which must have COBS headroom) per the active mode, and resize frame to the wire length
 	int encode_frame(std::vector<uint8_t> & frame, size_t len);
@@ -143,7 +170,10 @@ private:
 	std::vector<std::vector<uint8_t>> read_request_list_;
     std::mutex                        read_request_mutex_;
     size_t                            read_request_index_    = 0;
+    // Serial half-duplex reply timeout. The 10ms value is deliberately aggressive
+    // for serial; TCP/UDP relax it to net_read_reply_timeout_ms_ (see read_loop).
     int                               read_request_timeout_ms = 10;
+    int                               net_read_reply_timeout_ms_ = 1000;
     bool                              awaiting_reply_        = false;
     std::chrono::steady_clock::time_point last_request_time_;
 

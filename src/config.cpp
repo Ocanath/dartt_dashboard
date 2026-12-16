@@ -341,6 +341,12 @@ bool load_dartt_config(const char* json_path, DarttConfig& config, Plotter& plot
 		int framing = ser_settings.value("framing_mode", (int)FramingMode::COBS);
 		dl.set_framing_mode(framing == (int)FramingMode::HDLC ? FramingMode::HDLC : FramingMode::COBS);
 		dl.msg_type = ser_settings.value("frame_format", TYPE_SERIAL_MESSAGE);
+
+		// Transport selection and network target (recalled, not auto-connected).
+		int iface = ser_settings.value("transport_iface", (int)DarttLink::transport_iface_t::SERIAL);
+		dl.transport_iface = (DarttLink::transport_iface_t)iface;
+		dl.net_target_ip = ser_settings.value("net_target_ip", std::string("127.0.0.1"));
+		dl.net_port = (uint16_t)ser_settings.value("net_port", 5000);
 		if(baudrate != serial.get_baud_rate())
 		{
 			printf("Disconnecting serial...\n");
@@ -405,6 +411,9 @@ void save_serial_settings(json & j, DarttLink & dl)
 	serial_settings["baudrate"] = dl.serial.get_baud_rate();
 	serial_settings["frame_format"] = (int)dl.msg_type;
 	serial_settings["framing_mode"] = (int)dl.get_framing_mode();	//0 = COBS, 1 = HDLC
+	serial_settings["transport_iface"] = (int)dl.transport_iface;	//1 = SERIAL, 2 = UDP, 3 = TCP
+	serial_settings["net_target_ip"] = dl.net_target_ip;
+	serial_settings["net_port"] = dl.net_port;
 	j["serial_settings"] = serial_settings;
 }
 
