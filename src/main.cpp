@@ -336,6 +336,8 @@ int main(int argc, char* argv[])
 			}
 			dl.ctl_base.buf = nullptr;
 			dl.periph_base.buf = nullptr;
+			dl.clear_subscriptions();	// old regions point into the config buffers about to be freed
+			dl.build_read_requests();	// flush stale request frames (empty list -> no-op enqueue)
 			data_logger.clear_channels();
 			config = DarttConfig();
 
@@ -372,6 +374,8 @@ int main(int argc, char* argv[])
 			}
 			dl.ctl_base.buf = nullptr;
 			dl.periph_base.buf = nullptr;
+			dl.clear_subscriptions();	// old regions point into the config buffers about to be freed
+			dl.build_read_requests();	// flush stale request frames (empty list -> no-op enqueue)
 			data_logger.clear_channels();
 			config = DarttConfig();
 
