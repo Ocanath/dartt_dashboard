@@ -320,6 +320,7 @@ void DarttLink::read_loop()
     // byte-trickle of serial where 64 bytes sufficed.
     uint8_t chunk[DARTT_LINK_BUF_SIZE];
     FramingMode active_mode = framing_mode_.load();
+    int last_read_err = 0;
 
     while (running_)
     {
@@ -333,6 +334,11 @@ void DarttLink::read_loop()
         }
 
         int n = read_bytes(chunk, sizeof(chunk));
+        if (n < 0 && n != last_read_err)
+        {
+            printf("Serial read error rc=%d\n", n);	// DEBUG: only printed when the code changes, to avoid flooding
+        }
+        last_read_err = (n < 0) ? n : 0;
         if (n <= 0)
         {
 
@@ -370,7 +376,17 @@ void DarttLink::read_loop()
             int ret = COBS_STREAMING_IN_PROGRESS;
             if (mode == FramingMode::HDLC)
             {
+                size_t len_before = ppp_enc_.length;
                 size_t n_payload = parse_PPP_stream(b, &ppp_dec_, &ppp_enc_);
+                if (n_payload == 0 && len_before >= ppp_enc_.size)
+                {
+                    printf("HDLC error: stuffed buffer overrun, byte dropped\n");
+                }
+                else if (n_payload == 0 && b == FRAME_CHAR && len_before > 0)
+                {
+                    // delimiter seen with data buffered, but unstuffing yielded nothing (dangling escape or overrun)
+                    printf("HDLC error: bad frame, %zu bytes discarded\n", len_before + 1);
+                }
                 if (n_payload > 0)
                 {
                     cobs_dec_.length = n_payload;	// decoded payload shares dec_mem_
@@ -388,7 +404,11 @@ void DarttLink::read_loop()
 
             if (ret == COBS_SUCCESS)
             {
-    			process_frame();
+    			int frame_rc = process_frame();
+				if (frame_rc != DARTT_PROTOCOL_SUCCESS)
+				{
+					printf("Frame error rc=%d\n", frame_rc);	// DEBUG: -3 is checksum mismatch
+				}
                 cobs_enc_.length = 0;
 				if (awaiting_reply_ == false)
 				{
@@ -401,8 +421,13 @@ void DarttLink::read_loop()
             }
             else if (ret == COBS_ERROR_SERIAL_OVERRUN)
             {
+                printf("Framing error: serial overrun (no delimiter within buffer size)\n");
                 cobs_enc_.length = 0;
                 ppp_enc_.length  = 0;
+            }
+            else if (ret != COBS_STREAMING_IN_PROGRESS)
+            {
+                printf("COBS decode error rc=%d\n", ret);
             }
             // Hold the lock for the rest of the chunk regardless — more frames may follow
         }
